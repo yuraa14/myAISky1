@@ -182,8 +182,8 @@
         <div class="hint">평균 풍속 (WSD)</div>
       </div>
       <div class="card stat">
-        <div class="label">강수 상태</div>
-        <div class="value" id="stat-precip">--</div>
+        <div class="label">날씨 상태</div>
+        <div class="value" id="stat-condition">--</div>
         <div class="hint" id="stat-source">데이터 소스 확인 중</div>
       </div>
     </section>
@@ -242,12 +242,23 @@
 
     function setStatus(text) { $("control-status").textContent = text; }
 
+    // 날씨 상태 → 아이콘
+    function weatherIcon(cond) {
+      if (!cond) return "❔";
+      if (cond.includes("눈")) return "❄️";
+      if (cond.includes("비") || cond.includes("빗방울")) return "🌧️";
+      if (cond === "맑음") return "☀️";
+      if (cond === "구름많음") return "⛅";
+      if (cond === "흐림") return "☁️";
+      return "🌤️";
+    }
+
     function renderWeather(d) {
       state.last = d;
       $("stat-temp").textContent = d.temperature_c != null ? `${d.temperature_c}°C` : "--°C";
       $("stat-humidity").textContent = d.humidity_pct != null ? `${d.humidity_pct}%` : "--%";
       $("stat-wind").textContent = d.wind_ms != null ? `${d.wind_ms} m/s` : "-- m/s";
-      $("stat-precip").textContent = d.precipitation;
+      $("stat-condition").textContent = `${weatherIcon(d.condition)} ${d.condition}`;
       $("stat-location").textContent = `${d.location} · ${d.observed_at}`;
       $("stat-source").textContent = `소스: ${d.source}`;
       $("analysis-text").textContent = analyze(d);
@@ -260,10 +271,11 @@
       let feel = t >= 28 ? "더운 편이라 수분 섭취에 유의하세요."
                : t <= 5  ? "추운 날씨입니다. 보온에 신경 써 주세요."
                : "야외 활동하기 무난한 기온입니다.";
+      const sky = `현재 날씨는 '${d.condition}'입니다.`;
       const rain = d.precipitation === "강수 없음"
-        ? "현재 강수는 관측되지 않았습니다."
-        : `현재 ${d.precipitation} 이(가) 관측되고 있습니다.`;
-      return `${d.location}의 기온은 ${t}°C 입니다. ${feel} ${rain}`;
+        ? "강수는 관측되지 않았습니다."
+        : `${d.precipitation} 이(가) 관측되고 있습니다.`;
+      return `${d.location}의 기온은 ${t}°C 입니다. ${feel} ${sky} ${rain}`;
     }
 
     function drawTrend(points) {
@@ -336,7 +348,7 @@
         `기온: ${d.temperature_c ?? "-"}°C`,
         `습도: ${d.humidity_pct ?? "-"}%`,
         `풍속: ${d.wind_ms ?? "-"} m/s`,
-        `강수: ${d.precipitation}`,
+        `날씨 상태: ${d.condition} (강수: ${d.precipitation})`,
         `소스: ${d.source}`,
         "",
         analyze(d),
