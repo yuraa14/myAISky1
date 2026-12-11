@@ -27,6 +27,7 @@ from typing import AsyncIterator
 from urllib.parse import unquote
 
 import requests
+from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -68,6 +69,11 @@ KMA_ULTRA_FCST_URL = (
 KMA_SERVICE_KEY = unquote(os.getenv("KMA_SERVICE_KEY", "").strip())
 DEFAULT_LOCATION = "서울"
 DEFAULT_GRID = (55, 127)  # 기상청 격자 좌표 (nx, ny) - 서울
+KMA_SOURCE_LABEL = "Korea Meteorological Administration (KMA)"  # 대시보드·로그에 표시되는 출처
+KMA_CACHED_SOURCE_LABEL = "KMA (cached)"  # 호출 실패 시 마지막 성공값(캐시)을 쓸 때의 출처
+KMA_CACHE_MAX_AGE = timedelta(minutes=60)  # 캐시 폴백을 허용하는 최대 경과 시간
+# 마지막 성공 실황 캐시: (nx, ny) -> (raw 값 dict, 성공 시각 KST). 프로세스 메모리에만 보관한다.
+_KMA_CACHE: dict[tuple[int, int], tuple[dict[str, float | None], datetime]] = {}
 
 PTY_LABELS = {
     0: "강수 없음",
@@ -133,10 +139,36 @@ def fetch_weather_logs(limit: int) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+SCHEDULE_INTERVAL_MINUTES = 10  # 백그라운드 자동 적재 주기
+
+
+def scheduled_collect() -> None:
+    """10분 주기 작업: 기상청 실황을 조회해 SQLite 에 적재한다. 예외는 스케줄러를 죽이지 않도록 기록만 한다."""
+    try:
+        get_current_weather(*DEFAULT_GRID)
+    except Exception:  # noqa: BLE001 - 주기 작업은 어떤 실패에도 다음 주기가 돌아야 한다
+        logger.exception("스케줄러 적재 작업 실패")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()  # 서버 시작 시 DB 자동 생성
-    yield
+    scheduler = BackgroundScheduler(daemon=True)
+    scheduler.add_job(
+        scheduled_collect,
+        "interval",
+        minutes=SCHEDULE_INTERVAL_MINUTES,
+        id="weather_collect",
+        max_instances=1,      # 이전 주기가 끝나기 전에는 중복 실행하지 않음
+        coalesce=True,        # 밀린 실행은 한 번으로 합침
+        misfire_grace_time=300,
+    )
+    scheduler.start()
+    logger.info("백그라운드 스케줄러 시작: %d분 주기", SCHEDULE_INTERVAL_MINUTES)
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +193,7 @@ class WeatherData(BaseModel):
     condition: str                       # 날씨 상태 (강수 우선, 없으면 하늘상태)
     precipitation: str                   # 강수 형태 (PTY 코드 → 라벨)
     observed_at: str                     # 관측 기준 시각 (KST)
-    source: str                          # "KMA 초단기실황" 또는 "mock"
+    source: str                          # KMA_SOURCE_LABEL 또는 "mock"
     note: str | None = None              # 폴백 사유 등
 
 
@@ -212,37 +244,76 @@ def _kma_get_items(url: str, base_date: str, base_time: str, nx: int, ny: int,
     except requests.RequestException as exc:
         raise RuntimeError(f"기상청 API 연결 실패 ({type(exc).__name__})") from None
     if resp.status_code != 200:
-        raise RuntimeError(f"기상청 API HTTP {resp.status_code}")
+        raise RuntimeError(_http_error_message(resp.status_code))
 
     try:
         body = resp.json()["response"]
-    except (ValueError, KeyError):
+        header = body["header"]
+        result_code = header["resultCode"]
+        result_msg = header.get("resultMsg", "")
+    except (ValueError, KeyError, TypeError, AttributeError):
         # 인증키 미등록 등은 XML/텍스트 오류로 내려온다
         raise RuntimeError("기상청 API 응답 파싱 실패 (인증키 또는 요청값 확인)") from None
 
-    header = body["header"]
-    if header["resultCode"] != "00":
-        raise RuntimeError(f"기상청 API 오류 {header['resultCode']}: {header['resultMsg']}")
+    if result_code != "00":
+        raise RuntimeError(f"기상청 API 오류 {result_code}: {result_msg}")
 
-    return body["body"]["items"]["item"]
+    try:
+        items = body["body"]["items"]["item"]
+    except (KeyError, TypeError, AttributeError):
+        # 조회 결과가 없으면 items 가 빈 문자열("")로 내려온다
+        raise RuntimeError("기상청 API 응답에 items 없음 (조회 결과 없음)") from None
+    if isinstance(items, dict):  # 단건일 때 객체로 내려오는 경우 대비
+        items = [items]
+    if not isinstance(items, list) or not items:
+        raise RuntimeError("기상청 API 응답에 items 없음 (조회 결과 없음)")
+    return items
+
+
+def _http_error_message(status: int) -> str:
+    """HTTP 상태 코드별 사용자 메시지. 요청 URL·인증키는 포함하지 않는다."""
+    if status in (401, 403):
+        return f"기상청 API HTTP {status}: 인증 실패 (인증키 승인·활용신청 상태 확인 필요)"
+    if status == 429:
+        return "기상청 API HTTP 429: 호출 한도 초과"
+    if status >= 500:
+        return f"기상청 API HTTP {status}: 기상청 서버 오류"
+    return f"기상청 API HTTP {status}"
 
 
 def fetch_kma_current(nx: int, ny: int) -> dict[str, float]:
     """초단기실황(getUltraSrtNcst): 기온(T1H), 습도(REH), 풍속(WSD), 강수형태(PTY)."""
     base_date, base_time = _ncst_base(datetime.now(KST))
     items = _kma_get_items(KMA_ULTRA_NCST_URL, base_date, base_time, nx, ny, 10)
-    return {item["category"]: float(item["obsrValue"]) for item in items}
+    values: dict[str, float] = {}
+    for item in items:
+        try:
+            values[item["category"]] = float(item["obsrValue"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue  # 카테고리 누락·숫자가 아닌 값은 건너뛴다
+    if not values:
+        raise RuntimeError("기상청 실황 값 없음 (유효한 항목 0건)")
+    return values
 
 
 def fetch_kma_sky(nx: int, ny: int) -> int | None:
     """초단기예보(getUltraSrtFcst)에서 가장 가까운 시각의 하늘상태(SKY) 코드를 가져온다."""
     base_date, base_time = _fcst_base(datetime.now(KST))
     items = _kma_get_items(KMA_ULTRA_FCST_URL, base_date, base_time, nx, ny, 60)
-    sky_items = [item for item in items if item["category"] == "SKY"]
+    sky_items = [
+        item for item in items
+        if isinstance(item, dict) and item.get("category") == "SKY"
+    ]
     if not sky_items:
         return None
-    nearest = min(sky_items, key=lambda item: (item["fcstDate"], item["fcstTime"]))
-    return int(float(nearest["fcstValue"]))
+    try:
+        nearest = min(
+            sky_items,
+            key=lambda item: (str(item.get("fcstDate", "")), str(item.get("fcstTime", ""))),
+        )
+        return int(float(nearest["fcstValue"]))
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def fetch_kma_realtime(nx: int, ny: int) -> dict[str, float | None]:
@@ -279,34 +350,53 @@ def get_current_weather(nx: int = DEFAULT_GRID[0], ny: int = DEFAULT_GRID[1]) ->
     """기상청 실데이터를 조회(실패 시 mock 폴백)하고 SQLite 에 적재한 뒤 결과를 반환한다."""
     now = datetime.now(KST)
     note = None
+    observed = now
+    cache_suffix = ""
     try:
         raw = fetch_kma_realtime(nx, ny)
-        source = "KMA 초단기실황"
-    except RuntimeError as exc:
-        logger.warning("기상청 API 조회 실패, mock 사용: %s", exc)
-        raw = fetch_mock_current()
-        source = "mock"
-        note = str(exc)
+        _KMA_CACHE[(nx, ny)] = (dict(raw), now)  # 마지막 성공값 보관
+        source = KMA_SOURCE_LABEL
+    except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+        cached = _KMA_CACHE.get((nx, ny))
+        if cached is not None and now - cached[1] <= KMA_CACHE_MAX_AGE:
+            # 최근 성공값이 있으면 그 값을 쓰고 출처·사유를 명확히 남긴다
+            raw, observed = dict(cached[0]), cached[1]
+            age_min = int((now - cached[1]).total_seconds() // 60)
+            source = KMA_CACHED_SOURCE_LABEL
+            cache_suffix = " (캐시)"
+            note = f"{exc} → 캐시 사용 ({observed.strftime('%H:%M')} 기준, {age_min}분 전)"
+            logger.warning("기상청 API 조회 실패, 캐시 사용: %s", exc)
+        else:
+            reason = "유효한 캐시 없음" if cached is None else "캐시 만료"
+            logger.warning("기상청 API 조회 실패, mock 사용 (%s): %s", reason, exc)
+            raw = fetch_mock_current()
+            source = "mock"
+            note = f"{exc} ({reason}, mock 사용)"
 
     pty = int(raw.get("PTY") or 0)
     sky = raw.get("SKY")
     sky_code = int(sky) if sky is not None else None
+    condition = build_condition(pty, sky_code) + cache_suffix
     data = WeatherData(
         location=DEFAULT_LOCATION,
         temperature_c=raw.get("T1H"),
         humidity_pct=raw.get("REH"),
         wind_ms=raw.get("WSD"),
-        condition=build_condition(pty, sky_code),
+        condition=condition,
         precipitation=PTY_LABELS.get(pty, "알 수 없음"),
-        observed_at=now.strftime("%Y-%m-%d %H:%M"),
+        observed_at=observed.strftime("%Y-%m-%d %H:%M"),
         source=source,
         note=note,
     )
-    data.log_id = insert_weather_log(
-        temperature=data.temperature_c,
-        condition=data.condition,
-        timestamp=now.isoformat(timespec="seconds"),
-    )
+    try:
+        data.log_id = insert_weather_log(
+            temperature=data.temperature_c,
+            condition=data.condition,
+            timestamp=now.isoformat(timespec="seconds"),
+        )
+    except sqlite3.Error as exc:
+        # 적재 실패(잠금 등)가 대시보드 응답을 막지 않도록 log_id 만 비운다
+        logger.error("SQLite 적재 실패: %s", exc)
     return data
 
 
